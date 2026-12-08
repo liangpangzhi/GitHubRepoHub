@@ -1,4 +1,4 @@
-# 一键打包 GitHub Repo Hub 为单文件 exe（需已安装 Python 3.11+ 与 PySide6）
+﻿# 一键打包 GitHub Repo Hub 为单文件 exe（需已安装 Python 3.11+ 与 PySide6）
 # 用法：在仓库根目录执行  powershell -ExecutionPolicy Bypass -File .\build.ps1
 
 $ErrorActionPreference = "Stop"

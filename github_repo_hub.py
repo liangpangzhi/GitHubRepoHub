@@ -1,13 +1,16 @@
 # -*- coding: utf-8 -*-
 """
-GitHub Repo Hub v2.0.0
+GitHub Repo Hub v2.1.1
 Win11 毛玻璃风格的个人 GitHub 仓库管家（Star + 自有仓库）
 - Win11 Acrylic/Mica 毛玻璃半透明背景 + DWM 圆角 + 无系统边框
 - 自定义下载加速前缀（多源管理 / 测试可用性 / 全局开关 / 双地址复制打开）
+- 按项目下载 Release 应用（默认最新版本 / 自动测速选择最快加速源 / 取消全选 / 进度与限速展示）
+- 文本框右边缘可拖拽调整宽度，适配不同屏幕与输入习惯
 - 纯 Python + PySide6，打包为单文件 exe，无需另装运行环境
 """
 import os
 import sys
+import re
 import json
 import csv
 import time
@@ -26,7 +29,7 @@ from PySide6.QtCore import (Qt, QThread, Signal, QTimer, QPoint, QSize, QRect,
                             QRectF, QEvent, QObject)
 from PySide6.QtGui import (QColor, QIcon, QPainter, QPainterPath, QPen, QBrush,
                            QFont, QAction, QLinearGradient, QPixmap, QCursor,
-                           QGuiApplication)
+                           QGuiApplication, QPalette)
 from PySide6.QtWidgets import (QApplication, QWidget, QDialog, QFrame, QLabel,
                                QPushButton, QLineEdit, QCheckBox, QComboBox,
                                QTableWidget, QTableWidgetItem, QHeaderView,
@@ -36,7 +39,7 @@ from PySide6.QtWidgets import (QApplication, QWidget, QDialog, QFrame, QLabel,
                                QInputDialog, QSpinBox, QStyle, QScrollArea)
 
 APP_NAME = "GitHub Repo Hub"
-APP_VERSION = "2.0.0"
+APP_VERSION = "2.1.1"
 API_ROOT = "https://api.github.com"
 UA = "GitHubRepoHub/" + APP_VERSION
 
@@ -195,6 +198,7 @@ class Config(object):
         self.accelerators = [dict(x) for x in DEFAULT_ACCELERATORS]
         self.accel_global = True       # 全局是否对下载地址启用加速
         self.accel_active = ""         # 当前生效的加速前缀（空 = 自动选第一个启用的）
+        self.download_dir = os.path.join(os.path.expanduser("~"), "Downloads", "GitHubRepoHub")
         self.load()
 
     def load(self):
@@ -231,6 +235,7 @@ class Config(object):
             self.accelerators = out if out else [dict(x) for x in DEFAULT_ACCELERATORS]
         self.accel_global = bool(d.get("accel_global", True))
         self.accel_active = d.get("accel_active", "") or ""
+        self.download_dir = d.get("download_dir", "") or self.download_dir
 
     def save(self):
         try:
@@ -247,6 +252,7 @@ class Config(object):
                 "accelerators": self.accelerators,
                 "accel_global": self.accel_global,
                 "accel_active": self.accel_active,
+                "download_dir": self.download_dir,
             }
             tmp = CONFIG_FILE + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:
@@ -285,13 +291,18 @@ def normalize_prefix(prefix):
     return p
 
 
+def github_host(url):
+    """判断是否为 GitHub 官方下载域名（含 CDN 与 codeload）"""
+    host = urllib.parse.urlparse(url).netloc.lower()
+    return host.endswith("github.com") or host.endswith("githubusercontent.com") \
+        or "codeload" in host
+
+
 def is_accelerable(url):
     """仅对 github 下载类 https 地址拼接加速前缀"""
     if not url or not url.startswith("https://"):
         return False
-    host = urllib.parse.urlparse(url).netloc.lower()
-    return host.endswith("github.com") or host.endswith("githubusercontent.com") \
-        or host.endswith("github-releases.githubusercontent.com") or "codeload" in host
+    return github_host(url)
 
 
 def build_accel_url(prefix, url):
@@ -299,6 +310,140 @@ def build_accel_url(prefix, url):
     if not p or not is_accelerable(url):
         return url
     return p + url
+
+
+def format_size(num):
+    """把字节数格式化为易读体积"""
+    try:
+        n = float(num or 0)
+    except (TypeError, ValueError):
+        return "—"
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1024 or unit == "TB":
+            return "%.0f %s" % (n, unit) if unit == "B" else "%.1f %s" % (n, unit)
+        n /= 1024.0
+    return "—"
+
+
+def safe_filename(name):
+    """清理 Release 资产名，避免非法路径字符"""
+    s = os.path.basename(str(name or "").replace("\\", "/"))
+    s = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", s).strip(" .")
+    return s or "download.bin"
+
+
+def is_app_asset(name):
+    """判断资产是否为可安装/可运行的应用程序包"""
+    n = (name or "").lower()
+    if not n or n.endswith(ASSET_IGNORE):
+        return False
+    return any(n.endswith(ext.lower()) for ext in ASSET_PRIORITY)
+
+
+def download_candidates(cfg, url):
+    """生成下载地址候选列表：(地址, 来源标签)，加速源在前、原始地址兜底"""
+    out = []
+    if cfg.accel_global and is_accelerable(url):
+        prefixes = []
+        active = cfg.active_prefix()
+        if active:
+            prefixes.append(active)
+        for a in cfg.accelerators:
+            p = a.get("prefix") or ""
+            if a.get("enabled") and p and p not in prefixes:
+                prefixes.append(p)
+        for p in prefixes:
+            target = build_accel_url(p, url)
+            label = "加速：" + (urllib.parse.urlparse(p).netloc or p)
+            out.append((target, label))
+    out.append((url, "原始地址"))
+    return out
+
+
+class SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """跳转到非 GitHub 域名时移除 Authorization，避免 Token 泄露给代理或 CDN"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None and not github_host(new.full_url):
+            new.remove_header("Authorization")
+        return new
+
+
+def open_download_url(req, timeout):
+    """使用系统代理配置与统一 SSL 上下文发起请求"""
+    opener = urllib.request.build_opener(
+        SafeRedirectHandler(), urllib.request.HTTPSHandler(context=SSL_CTX))
+    return opener.open(req, timeout=timeout)
+
+
+def download_request(url, token=None, extra_headers=None):
+    req = urllib.request.Request(url)
+    req.add_header("User-Agent", UA)
+    req.add_header("Accept", "application/octet-stream, */*")
+    if token and github_host(url):
+        req.add_header("Authorization", "Bearer %s" % token)
+    for k, v in (extra_headers or {}).items():
+        req.add_header(k, v)
+    return req
+
+
+def probe_one_candidate(candidate, token):
+    """小范围请求探测单个下载源，返回带耗时与可用性的字典"""
+    url, label = candidate
+    t0 = time.monotonic()
+    try:
+        req = download_request(url, token, {"Range": "bytes=0-2047"})
+        with open_download_url(req, timeout=8) as r:
+            status = r.getcode()
+            head = r.read(256)
+        if status not in (200, 206):
+            raise RuntimeError("HTTP %d" % status)
+        low = head[:256].lower()
+        if b"<html" in low or b"<!doctype" in low:
+            raise RuntimeError("代理返回网页而非文件")
+        return {"url": url, "label": label, "ms": int((time.monotonic() - t0) * 1000),
+                "ok": True}
+    except Exception as e:
+        return {"url": url, "label": label, "ms": int((time.monotonic() - t0) * 1000),
+                "ok": False, "error": str(e)}
+
+
+def prepare_candidates(cfg, url, token, log=lambda msg: None):
+    """并发测速加速源，返回最快可用优先的候选列表"""
+    candidates = download_candidates(cfg, url)
+    accels = [c for c in candidates if c[1] != "原始地址"]
+    origin = [c for c in candidates if c[1] == "原始地址"]
+    if not accels:
+        return candidates
+    log("正在测速 %d 个加速源…" % len(accels))
+    with ThreadPoolExecutor(max_workers=min(4, len(accels))) as ex:
+        results = list(ex.map(lambda c: probe_one_candidate(c, token), accels))
+    fast = [r for r in results if r["ok"]]
+    slow = [r for r in results if not r["ok"]]
+    fast.sort(key=lambda r: r["ms"])
+    ordered = [(r["url"], "%s · %d ms" % (r["label"], r["ms"])) for r in fast]
+    # 探测已失败的源放到原始地址之后，避免明知不可用时仍浪费时间重试
+    ordered += origin
+    ordered += [(r["url"], "%s · 不可用" % r["label"]) for r in slow]
+    if fast:
+        log("已选择最快加速源：%s（%d ms）" % (fast[0]["label"], fast[0]["ms"]))
+    else:
+        log("全部加速源不可用，将尝试原始地址")
+    return ordered
+
+
+def unique_target_path(target_dir, name):
+    """目标文件已存在时自动追加序号，避免覆盖已有文件"""
+    base = os.path.join(target_dir, name)
+    if not os.path.exists(base):
+        return base
+    stem, ext = os.path.splitext(name)
+    for i in range(1, 1000):
+        cand = os.path.join(target_dir, "%s (%d)%s" % (stem, i, ext))
+        if not os.path.exists(cand):
+            return cand
+    return base
 
 
 # ----------------------------------------------------------------------------
@@ -538,6 +683,167 @@ class AccelTestWorker(QThread):
             ok, msg = self._test_one(prefix)
             self.sig_one.emit(row, ok, msg)
         self.sig_all.emit()
+
+
+class ReleaseFetchWorker(QThread):
+    """按需读取仓库 Release 资产（默认仅最新版本）"""
+    sig_done = Signal(list)
+    sig_fail = Signal(str)
+
+    def __init__(self, full_name, token, latest_only=True):
+        QThread.__init__(self)
+        self.full_name = full_name
+        self.token = token
+        self.latest_only = latest_only
+
+    def run(self):
+        try:
+            releases = []
+            if self.latest_only:
+                latest = api_get("/repos/%s/releases/latest" % self.full_name,
+                                 self.token, timeout=20)
+                if latest and latest.get("tag_name"):
+                    releases.append(latest)
+            else:
+                for page in (1, 2):
+                    batch = api_get("/repos/%s/releases?per_page=10&page=%d"
+                                    % (self.full_name, page), self.token, timeout=20)
+                    releases.extend(batch)
+                    if len(batch) < 10:
+                        break
+            assets = []
+            for rel in releases:
+                tag = rel.get("tag_name") or rel.get("name") or "—"
+                published = (rel.get("published_at") or rel.get("created_at") or "")[:10]
+                for a in rel.get("assets") or []:
+                    url = a.get("browser_download_url") or ""
+                    if not url:
+                        continue
+                    assets.append({
+                        "name": a.get("name") or os.path.basename(urllib.parse.urlparse(url).path),
+                        "url": url,
+                        "size": a.get("size", 0) or 0,
+                        "downloads": a.get("download_count", 0) or 0,
+                        "release": tag,
+                        "published": published,
+                    })
+            self.sig_done.emit(assets)
+        except ApiError as e:
+            if e.kind == "notfound":
+                self.sig_fail.emit("该仓库暂无 Releases，或当前账号无权访问。")
+            else:
+                self.sig_fail.emit(e.message)
+        except Exception as e:
+            log("release fetch error: %r" % e)
+            self.sig_fail.emit("读取 Releases 失败：%s" % e)
+
+
+class DownloadCancelled(Exception):
+    pass
+
+
+class ReleaseDownloadWorker(QThread):
+    """后台下载 Release 资产，自动测速选源并逐个回退"""
+    sig_log = Signal(str)
+    sig_file_start = Signal(int, str, str)        # 序号, 文件名, 当前下载源
+    sig_progress = Signal(int, int, int, float)   # 序号, 已下载, 总大小, 字节/秒
+    sig_file_done = Signal(int, str, bool, str)   # 序号, 本地路径, 是否成功, 说明
+    sig_all_done = Signal(int, int, bool)         # 成功数, 失败数, 是否取消
+
+    def __init__(self, tasks, target_dir, cfg, token):
+        QThread.__init__(self)
+        self.tasks = tasks
+        self.target_dir = target_dir
+        self.cfg = cfg
+        self.token = token
+        self._cancel = threading.Event()
+
+    def cancel(self):
+        self._cancel.set()
+
+    @staticmethod
+    def _cleanup(path):
+        try:
+            if os.path.exists(path):
+                os.remove(path)
+        except OSError:
+            pass
+
+    def _download_one(self, idx, task):
+        name = safe_filename(task.get("name"))
+        final = unique_target_path(self.target_dir, name)
+        tmp = final + ".part"
+        candidates = prepare_candidates(
+            self.cfg, task.get("url") or "", self.token,
+            lambda msg: self.sig_log.emit(msg))
+        last_error = "没有可用的下载地址"
+        for url, source in candidates:
+            if self._cancel.is_set():
+                break
+            self.sig_file_start.emit(idx, name, source)
+            done = 0
+            bps = 0.0
+            try:
+                req = download_request(url, self.token)
+                with open_download_url(req, timeout=30) as r:
+                    if r.getcode() not in (200, 206):
+                        raise RuntimeError("HTTP %d" % r.getcode())
+                    total = int(r.headers.get("Content-Length") or task.get("size") or 0)
+                    ctype = (r.headers.get("Content-Type") or "").lower()
+                    with open(tmp, "wb") as f:
+                        first = True
+                        last_emit = time.monotonic()
+                        window_start = last_emit
+                        window_bytes = 0
+                        while True:
+                            chunk = r.read(256 * 1024)
+                            if not chunk:
+                                break
+                            if self._cancel.is_set():
+                                raise DownloadCancelled()
+                            if first:
+                                low = chunk[:512].lower()
+                                if b"<html" in low or b"<!doctype" in low or "text/html" in ctype:
+                                    raise RuntimeError("下载源返回网页而非文件")
+                                first = False
+                            f.write(chunk)
+                            done += len(chunk)
+                            window_bytes += len(chunk)
+                            now = time.monotonic()
+                            if now - last_emit >= 0.25:
+                                bps = window_bytes / max(now - window_start, 0.001)
+                                self.sig_progress.emit(idx, done, total, bps)
+                                last_emit = now
+                                window_start = now
+                                window_bytes = 0
+                    if total and done < total:
+                        raise RuntimeError("下载不完整：%s / %s" % (format_size(done), format_size(total)))
+                    if done == 0:
+                        raise RuntimeError("下载内容为空")
+                os.replace(tmp, final)
+                self.sig_progress.emit(idx, done, total, bps)
+                return True, final, "%s（源：%s）" % (format_size(done), source)
+            except DownloadCancelled:
+                self._cleanup(tmp)
+                return False, "", "已取消"
+            except Exception as e:
+                last_error = "%s：%s" % (source, e)
+                self.sig_log.emit("%s 下载失败，准备切换下载源：%s" % (name, last_error))
+                self._cleanup(tmp)
+        return False, "", last_error
+
+    def run(self):
+        ok = fail = 0
+        for idx, task in enumerate(self.tasks):
+            if self._cancel.is_set():
+                break
+            success, path, msg = self._download_one(idx, task)
+            self.sig_file_done.emit(idx, path, success, msg)
+            if success:
+                ok += 1
+            else:
+                fail += 1
+        self.sig_all_done.emit(ok, fail, self._cancel.is_set())
 
 
 # ----------------------------------------------------------------------------
@@ -888,6 +1194,68 @@ class TitleBar(QWidget):
         self.win.toggle_max()
 
 
+class ResizableLineEdit(QLineEdit):
+    """带右侧拖拽手柄的文本框：按住右边缘左右拖动即可调整宽度"""
+
+    HANDLE_WIDTH = 12
+
+    def __init__(self, text="", parent=None, min_width=100):
+        QLineEdit.__init__(self, text, parent)
+        self._resizing = False
+        self._press_x = 0
+        self._press_width = 0
+        self._min_width = min_width
+        self.setTextMargins(8, 2, self.HANDLE_WIDTH + 4, 2)
+        self.setCursor(Qt.IBeamCursor)
+
+    def _in_handle(self, pos):
+        return pos.x() >= self.width() - self.HANDLE_WIDTH
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.LeftButton and self._in_handle(e.position().toPoint()):
+            self._resizing = True
+            self._press_x = e.globalPosition().toPoint().x()
+            self._press_width = self.width()
+            self.setCursor(Qt.SizeHorCursor)
+            e.accept()
+            return
+        super().mousePressEvent(e)
+
+    def mouseMoveEvent(self, e):
+        if self._resizing:
+            delta = e.globalPosition().toPoint().x() - self._press_x
+            self.setFixedWidth(max(self._min_width, self._press_width + delta))
+            e.accept()
+            return
+        self.setCursor(Qt.SizeHorCursor if self._in_handle(e.position().toPoint())
+                       else Qt.IBeamCursor)
+        super().mouseMoveEvent(e)
+
+    def mouseReleaseEvent(self, e):
+        if self._resizing:
+            self._resizing = False
+            self.setCursor(Qt.IBeamCursor)
+            e.accept()
+            return
+        super().mouseReleaseEvent(e)
+
+    def leaveEvent(self, e):
+        if not self._resizing:
+            self.setCursor(Qt.IBeamCursor)
+        super().leaveEvent(e)
+
+    def paintEvent(self, e):
+        super().paintEvent(e)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        color = QColor(self.palette().color(QPalette.Mid))
+        painter.setPen(QPen(color, 1))
+        x = self.width() - self.HANDLE_WIDTH + 3
+        y = self.height() // 2
+        for dx in (0, 3, 6):
+            painter.drawLine(x + dx, y - 5, x + dx, y + 5)
+
+
 # ----------------------------------------------------------------------------
 # 下载加速设置对话框
 # ----------------------------------------------------------------------------
@@ -916,13 +1284,13 @@ class AccelEditDialog(GlassBase, QDialog):
         lay.addWidget(hint)
 
         lay.addWidget(self._label("加速前缀"))
-        self.ed_prefix = QLineEdit()
+        self.ed_prefix = ResizableLineEdit(min_width=240)
         self.ed_prefix.setPlaceholderText("例如 https://ghproxy.net/")
         self.ed_prefix.setText(prefix)
         lay.addWidget(self.ed_prefix)
 
         lay.addWidget(self._label("备注（可选）"))
-        self.ed_note = QLineEdit()
+        self.ed_note = ResizableLineEdit(min_width=240)
         self.ed_note.setPlaceholderText("例如：公共代理，速度较快")
         self.ed_note.setText(note)
         lay.addWidget(self.ed_note)
@@ -1279,6 +1647,349 @@ class AccelDialog(GlassBase, QDialog):
 
 
 # ----------------------------------------------------------------------------
+# Release 应用下载对话框
+# ----------------------------------------------------------------------------
+class ReleaseDownloadDialog(GlassBase, QDialog):
+    """按项目列出 Release 资产并加速下载到本地"""
+
+    def __init__(self, repo, cfg, token, parent=None):
+        QDialog.__init__(self, parent)
+        self.init_glass(cfg)
+        self.repo = repo
+        self.token = token
+        self.assets = []
+        self.tasks = []
+        self.sources = {}
+        self.fetch_worker = None
+        self.dl_worker = None
+        self.setWindowFlags(Qt.FramelessWindowHint | Qt.Dialog)
+        self.setWindowTitle("下载 Release 应用 - %s" % repo.get("key", ""))
+        self.setMinimumSize(900, 600)
+        self.resize(1040, 700)
+        self.build_ui()
+        self.setStyleSheet(build_qss(palette(self._dark), 14))
+        self.start_fetch()
+
+    def build_ui(self):
+        root = QVBoxLayout(self)
+        root.setContentsMargins(2, 2, 2, 2)
+        root.setSpacing(0)
+
+        head = QWidget()
+        head.setFixedHeight(48)
+        hl = QHBoxLayout(head)
+        hl.setContentsMargins(22, 0, 8, 0)
+        t = QLabel("下载 Release 应用")
+        t.setObjectName("AppTitle")
+        hl.addWidget(t)
+        sub = QLabel(self.repo.get("key", ""))
+        sub.setObjectName("AppSub")
+        hl.addWidget(sub)
+        hl.addStretch(1)
+        b_close = QPushButton("✕")
+        b_close.setObjectName("CloseBtn")
+        b_close.setFixedSize(38, 26)
+        b_close.setCursor(Qt.PointingHandCursor)
+        b_close.clicked.connect(self.close)
+        hl.addWidget(b_close)
+        root.addWidget(head)
+
+        body = QWidget()
+        root.addWidget(body, 1)
+        lay = QVBoxLayout(body)
+        lay.setContentsMargins(22, 4, 22, 16)
+        lay.setSpacing(10)
+
+        hint = QLabel("已默认勾选应用程序包（exe/msi/zip 等）。下载时会对启用的加速源并发测速，"
+                      "优先使用最快可用源；源失败时自动切换其它源，最后回退 GitHub 原始地址。")
+        hint.setObjectName("Hint")
+        hint.setWordWrap(True)
+        lay.addWidget(hint)
+
+        self.ck_latest = QCheckBox("仅显示最新版本 Release（关闭则列出最近 10 个版本）")
+        self.ck_latest.setChecked(True)
+        self.ck_latest.setToolTip("默认只下载最新发布的应用程序；取消勾选可查看历史版本")
+        self.ck_latest.toggled.connect(self.start_fetch)
+        lay.addWidget(self.ck_latest)
+
+        drow = QHBoxLayout()
+        drow.setSpacing(8)
+        lb = QLabel("保存目录")
+        lb.setObjectName("FieldLabel")
+        drow.addWidget(lb)
+        self.ed_dir = ResizableLineEdit(self.cfg.download_dir, min_width=320)
+        self.ed_dir.setFixedWidth(520)
+        drow.addWidget(self.ed_dir, 1)
+        b_browse = QPushButton("浏览…")
+        b_browse.clicked.connect(self.on_browse_dir)
+        drow.addWidget(b_browse)
+        b_open = QPushButton("打开文件夹")
+        b_open.clicked.connect(self.on_open_dir)
+        drow.addWidget(b_open)
+        lay.addLayout(drow)
+
+        self.table = QTableWidget(0, 6)
+        self.table.setHorizontalHeaderLabels(["选择", "文件名", "Release", "大小", "下载次数", "状态"])
+        self.table.verticalHeader().setVisible(False)
+        self.table.setAlternatingRowColors(True)
+        self.table.setShowGrid(False)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.table.verticalHeader().setDefaultSectionSize(31)
+        hh = self.table.horizontalHeader()
+        hh.setSectionResizeMode(0, QHeaderView.Fixed)
+        self.table.setColumnWidth(0, 58)
+        hh.setSectionResizeMode(1, QHeaderView.Stretch)
+        hh.setSectionResizeMode(2, QHeaderView.Interactive)
+        self.table.setColumnWidth(2, 130)
+        hh.setSectionResizeMode(3, QHeaderView.Interactive)
+        self.table.setColumnWidth(3, 100)
+        hh.setSectionResizeMode(4, QHeaderView.Interactive)
+        self.table.setColumnWidth(4, 100)
+        hh.setSectionResizeMode(5, QHeaderView.Interactive)
+        self.table.setColumnWidth(5, 260)
+        lay.addWidget(self.table, 1)
+
+        btns = QHBoxLayout()
+        btns.setSpacing(8)
+        self.btn_refresh = QPushButton("重新读取")
+        self.btn_refresh.clicked.connect(self.start_fetch)
+        btns.addWidget(self.btn_refresh)
+        self.btn_apps = QPushButton("全选应用")
+        self.btn_apps.clicked.connect(lambda: self.toggle_all(True))
+        btns.addWidget(self.btn_apps)
+        self.btn_clear = QPushButton("取消所有勾选")
+        self.btn_clear.clicked.connect(self.clear_all)
+        btns.addWidget(self.btn_clear)
+        self.btn_invert = QPushButton("反选")
+        self.btn_invert.clicked.connect(lambda: self.toggle_all(False))
+        btns.addWidget(self.btn_invert)
+        btns.addStretch(1)
+        self.btn_cancel = QPushButton("取消下载")
+        self.btn_cancel.setEnabled(False)
+        self.btn_cancel.clicked.connect(self.on_cancel)
+        btns.addWidget(self.btn_cancel)
+        self.btn_start = QPushButton("开始下载")
+        self.btn_start.setObjectName("Primary")
+        self.btn_start.setEnabled(False)
+        self.btn_start.clicked.connect(self.on_start)
+        btns.addWidget(self.btn_start)
+        lay.addLayout(btns)
+
+        self.lb_status = QLabel("正在读取 Releases…")
+        self.lb_status.setObjectName("Hint")
+        lay.addWidget(self.lb_status)
+        self.progress = QProgressBar()
+        self.progress.setFixedHeight(8)
+        self.progress.setValue(0)
+        lay.addWidget(self.progress)
+
+    # -------------------------------------------------------------- 数据
+    def start_fetch(self):
+        if self.fetch_worker and self.fetch_worker.isRunning():
+            return
+        if self.dl_worker and self.dl_worker.isRunning():
+            return
+        self.table.setRowCount(0)
+        self.assets = []
+        self.btn_start.setEnabled(False)
+        mode = "最新版本" if self.ck_latest.isChecked() else "最近 10 个版本"
+        self.lb_status.setText("正在读取 %s 的 %s Release…" % (self.repo.get("key", ""), mode))
+        self.fetch_worker = ReleaseFetchWorker(self.repo.get("key", ""), self.token,
+                                               self.ck_latest.isChecked())
+        self.fetch_worker.sig_done.connect(self.on_fetch_done)
+        self.fetch_worker.sig_fail.connect(self.on_fetch_fail)
+        self.fetch_worker.start()
+
+    def on_fetch_done(self, assets):
+        self.assets = assets
+        self.table.setRowCount(len(assets))
+        for r, a in enumerate(assets):
+            ci = QTableWidgetItem("")
+            ci.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+            ci.setCheckState(Qt.Checked if is_app_asset(a["name"]) else Qt.Unchecked)
+            self.table.setItem(r, 0, ci)
+            for col, text in ((1, a["name"]), (2, a["release"]),
+                              (3, format_size(a["size"])), (4, str(a["downloads"]))):
+                cell = QTableWidgetItem(text)
+                cell.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+                self.table.setItem(r, col, cell)
+            st = QTableWidgetItem("待下载")
+            st.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+            st.setToolTip(a["url"])
+            self.table.setItem(r, 5, st)
+        apps = sum(1 for a in assets if is_app_asset(a["name"]))
+        mode = "最新版本" if self.ck_latest.isChecked() else "最近 10 个版本"
+        self.btn_start.setEnabled(bool(assets))
+        self.lb_status.setText("%s：共 %d 个资产，默认勾选 %d 个应用程序；勾选后可开始下载。"
+                               % (mode, len(assets), apps))
+
+    def on_fetch_fail(self, msg):
+        self.lb_status.setText(msg)
+        QMessageBox.information(self, "读取 Releases", msg)
+
+    def toggle_all(self, apps_only):
+        self.table.blockSignals(True)
+        for r in range(self.table.rowCount()):
+            ci = self.table.item(r, 0)
+            if not ci:
+                continue
+            if apps_only:
+                checked = is_app_asset(self.assets[r]["name"]) if r < len(self.assets) else False
+            else:
+                checked = ci.checkState() != Qt.Checked
+            ci.setCheckState(Qt.Checked if checked else Qt.Unchecked)
+        self.table.blockSignals(False)
+        n = sum(1 for r in range(self.table.rowCount())
+                if self.table.item(r, 0) and self.table.item(r, 0).checkState() == Qt.Checked)
+        self.lb_status.setText("已勾选 %d / %d 个资产。" % (n, self.table.rowCount()))
+
+    def clear_all(self):
+        """取消所有资产的勾选状态"""
+        self.table.blockSignals(True)
+        for r in range(self.table.rowCount()):
+            ci = self.table.item(r, 0)
+            if ci:
+                ci.setCheckState(Qt.Unchecked)
+        self.table.blockSignals(False)
+        self.lb_status.setText("已取消所有勾选，可重新选择需要下载的应用。")
+
+    # -------------------------------------------------------------- 目录
+    def on_browse_dir(self):
+        current = self.ed_dir.text().strip() or os.path.expanduser("~")
+        path = QFileDialog.getExistingDirectory(self, "选择保存目录", current)
+        if path:
+            self.ed_dir.setText(path)
+            self.cfg.download_dir = path
+            self.cfg.save()
+
+    def on_open_dir(self):
+        path = self.ed_dir.text().strip()
+        if not path:
+            return
+        try:
+            os.makedirs(path, exist_ok=True)
+            os.startfile(path)
+        except Exception as e:
+            QMessageBox.warning(self, "打开失败", str(e))
+
+    # -------------------------------------------------------------- 下载
+    def on_start(self):
+        if self.dl_worker and self.dl_worker.isRunning():
+            return
+        tasks = []
+        for r in range(self.table.rowCount()):
+            ci = self.table.item(r, 0)
+            if ci and ci.checkState() == Qt.Checked and r < len(self.assets):
+                task = dict(self.assets[r])
+                task["row"] = r
+                tasks.append(task)
+        if not tasks:
+            QMessageBox.information(self, "提示", "请至少勾选一个资产。")
+            return
+        target = self.ed_dir.text().strip()
+        if not target:
+            QMessageBox.information(self, "提示", "请先选择保存目录。")
+            return
+        try:
+            os.makedirs(target, exist_ok=True)
+        except Exception as e:
+            QMessageBox.warning(self, "无法创建保存目录", str(e))
+            return
+        self.cfg.download_dir = target
+        self.cfg.save()
+
+        self.tasks = tasks
+        self.sources = {}
+        self.progress.setValue(0)
+        for task in tasks:
+            st = self.table.item(task["row"], 5)
+            if st:
+                st.setText("等待下载")
+        self.btn_start.setEnabled(False)
+        self.btn_refresh.setEnabled(False)
+        self.btn_apps.setEnabled(False)
+        self.btn_clear.setEnabled(False)
+        self.btn_invert.setEnabled(False)
+        self.ck_latest.setEnabled(False)
+        self.btn_cancel.setEnabled(True)
+        self.dl_worker = ReleaseDownloadWorker(tasks, target, self.cfg, self.token)
+        self.dl_worker.sig_log.connect(self.set_status)
+        self.dl_worker.sig_file_start.connect(self.on_file_start)
+        self.dl_worker.sig_progress.connect(self.on_progress)
+        self.dl_worker.sig_file_done.connect(self.on_file_done)
+        self.dl_worker.sig_all_done.connect(self.on_all_done)
+        self.dl_worker.start()
+
+    def set_status(self, text):
+        self.lb_status.setText(text)
+
+    def on_file_start(self, idx, name, source):
+        self.sources[idx] = source
+        if idx < len(self.tasks):
+            st = self.table.item(self.tasks[idx]["row"], 5)
+            if st:
+                st.setText("下载中…")
+        self.lb_status.setText("%s · 正在从 %s 下载" % (name, source))
+
+    def on_progress(self, idx, done, total, bps):
+        if not self.tasks:
+            return
+        frac = min(done / float(total), 1.0) if total else 0.0
+        pct = int((idx + frac) / len(self.tasks) * 100)
+        self.progress.setValue(max(0, min(pct, 100)))
+        speed = ("%.1f MB/s" % (bps / 1024 / 1024)) if bps >= 1024 * 1024 \
+            else ("%.0f KB/s" % (bps / 1024))
+        self.lb_status.setText("%s · %s / %s · %s · 源：%s"
+                               % (self.tasks[idx]["name"], format_size(done),
+                                  format_size(total) if total else "未知大小",
+                                  speed, self.sources.get(idx, "…")))
+
+    def on_file_done(self, idx, path, ok, msg):
+        if idx >= len(self.tasks):
+            return
+        st = self.table.item(self.tasks[idx]["row"], 5)
+        if st:
+            st.setText("完成" if ok else "失败")
+            st.setToolTip(path if ok else msg)
+            pal = palette(self._dark)
+            st.setForeground(QBrush(QColor(pal["ok"] if ok else "#E0605C")))
+
+    def on_all_done(self, ok, fail, canceled):
+        self.btn_start.setEnabled(True)
+        self.btn_refresh.setEnabled(True)
+        self.btn_apps.setEnabled(True)
+        self.btn_clear.setEnabled(True)
+        self.btn_invert.setEnabled(True)
+        self.ck_latest.setEnabled(True)
+        self.btn_cancel.setEnabled(False)
+        if canceled:
+            self.lb_status.setText("已取消下载：成功 %d 个，未完成 %d 个。临时文件已清理。"
+                                   % (ok, fail))
+            return
+        if fail:
+            self.progress.setValue(0)
+        self.lb_status.setText("下载结束：成功 %d 个，失败 %d 个。保存目录：%s"
+                               % (ok, fail, self.ed_dir.text()))
+        QMessageBox.information(self, "下载完成",
+                                "成功 %d 个，失败 %d 个。\n\n保存目录：\n%s"
+                                % (ok, fail, self.ed_dir.text()))
+
+    def on_cancel(self):
+        if self.dl_worker and self.dl_worker.isRunning():
+            self.dl_worker.cancel()
+            self.lb_status.setText("正在取消，临时文件将在下载线程退出后清理…")
+
+    def closeEvent(self, e):
+        if self.dl_worker and self.dl_worker.isRunning():
+            self.dl_worker.cancel()
+            self.dl_worker.wait(3000)
+        if self.fetch_worker and self.fetch_worker.isRunning():
+            self.fetch_worker.wait(2000)
+        QDialog.closeEvent(self, e)
+
+
+# ----------------------------------------------------------------------------
 # 主窗口
 # ----------------------------------------------------------------------------
 class MainWindow(GlassBase, QWidget):
@@ -1322,14 +2033,14 @@ class MainWindow(GlassBase, QWidget):
         r1 = QHBoxLayout()
         r1.setSpacing(8)
         r1.addWidget(self._field_label("用户名"))
-        self.ed_user = QLineEdit()
+        self.ed_user = ResizableLineEdit(min_width=120)
         self.ed_user.setPlaceholderText("GitHub 用户名")
         self.ed_user.setFixedWidth(170)
         self.ed_user.returnPressed.connect(self.start_fetch)
         r1.addWidget(self.ed_user)
         r1.addSpacing(6)
         r1.addWidget(self._field_label("Token"))
-        self.ed_token = QLineEdit()
+        self.ed_token = ResizableLineEdit(min_width=140)
         self.ed_token.setPlaceholderText("可选，填写后 API 限额更高")
         self.ed_token.setEchoMode(QLineEdit.Password)
         self.ed_token.setFixedWidth(220)
@@ -1362,7 +2073,7 @@ class MainWindow(GlassBase, QWidget):
             r2.addWidget(b)
         self._seg_buttons["all"].setChecked(True)
 
-        self.ed_search = QLineEdit()
+        self.ed_search = ResizableLineEdit(min_width=140)
         self.ed_search.setPlaceholderText("搜索项目名称 / 描述 / 备注")
         self.ed_search.setClearButtonEnabled(True)
         self.ed_search.setFixedWidth(250)
@@ -1376,6 +2087,11 @@ class MainWindow(GlassBase, QWidget):
         self.btn_accel = QPushButton("加速设置")
         self.btn_accel.setCursor(Qt.PointingHandCursor)
         r2.addWidget(self.btn_accel)
+
+        self.btn_release = QPushButton("下载 Release")
+        self.btn_release.setCursor(Qt.PointingHandCursor)
+        self.btn_release.setToolTip("下载选中项目的 Releases 应用（自动测速选择最快加速源）")
+        r2.addWidget(self.btn_release)
 
         r2.addStretch(1)
         self.btn_export = QPushButton("导出 CSV")
@@ -1430,6 +2146,7 @@ class MainWindow(GlassBase, QWidget):
         # 信号
         self.btn_fetch.clicked.connect(self.start_fetch)
         self.btn_accel.clicked.connect(self.open_accel_dialog)
+        self.btn_release.clicked.connect(self.open_release_download)
         self.btn_export.clicked.connect(self.export_csv)
         self.ck_accel.toggled.connect(self.on_accel_toggle)
         self.ck_show_token.toggled.connect(self.on_show_token)
@@ -1722,6 +2439,15 @@ class MainWindow(GlassBase, QWidget):
         if self.items:
             self.set_status("显示 %d / %d 个仓库" % (vis, len(self.items)))
 
+    # ------------------------------------------------------ Release 下载
+    def open_release_download(self):
+        it = self.current_item()
+        if not it:
+            QMessageBox.information(self, "提示", "请先在列表中选择一个项目。")
+            return
+        dlg = ReleaseDownloadDialog(it, self.cfg, self.ed_token.text().strip(), self)
+        dlg.exec()
+
     # -------------------------------------------------------- 加速设置
     def open_accel_dialog(self):
         dlg = AccelDialog(self.cfg, self)
@@ -1882,6 +2608,10 @@ class MainWindow(GlassBase, QWidget):
         pre = self.cfg.active_prefix()
         accel_ok = bool(pre) and is_accelerable(it.get("download") or "")
 
+        a0 = QAction("下载 Release 应用…", self)
+        a0.triggered.connect(self.open_release_download)
+        m.addAction(a0)
+        m.addSeparator()
         a1 = QAction("复制加速下载地址", self)
         a1.setEnabled(accel_ok)
         a1.triggered.connect(lambda: self.copy_download(True))
@@ -1920,6 +2650,9 @@ class MainWindow(GlassBase, QWidget):
         a1 = QAction("拉取仓库（F5）", self)
         a1.triggered.connect(self.start_fetch)
         m.addAction(a1)
+        a0 = QAction("下载 Release 应用…", self)
+        a0.triggered.connect(self.open_release_download)
+        m.addAction(a0)
         a2 = QAction("加速设置…", self)
         a2.triggered.connect(self.open_accel_dialog)
         m.addAction(a2)
@@ -1940,7 +2673,7 @@ class MainWindow(GlassBase, QWidget):
             self, "关于 " + APP_NAME,
             "%s v%s\n\n"
             "个人 GitHub 仓库管家：一键拉取 Star 与自有仓库，生成 git clone 地址与下载地址，"
-            "支持备注、搜索筛选、CSV 导出与自定义下载加速。\n\n"
+            "支持备注、搜索筛选、CSV 导出、Release 应用加速下载与自定义下载加速。\n\n"
             "界面：Windows 11 毛玻璃（亚克力模糊）+ 圆角无边框\n"
             "配置目录：%s" % (APP_NAME, APP_VERSION, CONFIG_DIR))
 
